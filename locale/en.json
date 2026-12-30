@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ai-rules",
+    "description": "Open Rules next to Send to view and edit AGENTS.md, CLAUDE.md and Cursor rule files in the current workspace. Save changes manually. This editor does not match rules or send their contents to the model."
+  }
+}

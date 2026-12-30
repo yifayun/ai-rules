@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ai-rules",
+    "description": "在发送键旁打开“规则”，查看和编辑当前工作区的 AGENTS.md、CLAUDE.md 和 Cursor 规则原文。手动保存到原文件，不自动匹配规则或向模型注入内容。"
+  }
+}

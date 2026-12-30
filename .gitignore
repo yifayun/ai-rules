@@ -1,0 +1,10 @@
+node_modules/
+*.log
+*.tgz
+.env*
+.npmrc
+.rules-install-cache/
+.superpowers/
+test/case-*/
+test/ui-check-*/
+test/rules-live-*/
