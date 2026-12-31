@@ -4,6 +4,8 @@
 
 View and edit `AGENTS.md`, `CLAUDE.md`, `.cursorrules` and `.cursor/rules/*.mdc` from the DeepSeek Harness composer. Open **Rules** next to Send, select a file, and click **Save** or press **Ctrl/Cmd+S**. The editor only opens files on request. It does not inject text into model requests or change how DSH loads instructions.
 
+Starting with 1.1.1, the panel uses an authenticated DSH Connection channel for the host owner. It never submits a chat command, even when a file operation fails. Existing history is left intact.
+
 ## 安装 / Installation
 
 在 DeepSeek Harness 的插件管理器中选择添加插件，输入 `github:yifayun/ai-rules`，或在目标配置下使用 CLI：
@@ -19,6 +21,8 @@ This is a source-installable DSH bundle. No build step or npm publication is nee
 这是一个手动文本编辑器。启用后，在 DSH 会话输入框的发送键旁点击 **规则**。选择列表中的文件查看原文，编辑后点击 **保存** 或按 **Ctrl+S**（macOS 为 **Cmd+S**）。**重新读取** 从原位置载入文件，**返回列表** 可切换文件。
 
 列表只查询文件信息。只有打开、重读或保存时才读取所选文件的正文。插件不监听聊天消息，不注册模型工具，不解析或匹配规则，也不会把正文加入模型上下文。保存仅表示文件已写入；DSH 的工作区指令加载和其他编辑器如何使用它，各自独立。
+
+从 1.1.1 起，面板通过 DSH 的独立认证接口读写文件，仅向宿主所有者开放。操作结果和错误只在面板显示，不再提交聊天命令。升级不会删除旧记录。请先保存草稿，更新后重新加载插件并刷新页面，确保界面和宿主使用同一版本。
 
 ## 支持的文件
 
@@ -38,4 +42,7 @@ This is a source-installable DSH bundle. No build step or npm publication is nee
 
 ## 开发验证
 
-在源码目录使用 Node 24 运行 `npm install --ignore-scripts` 和 `npm test`。测试使用隔离项目、内存文件服务和界面事件夹具，不访问 SSH 服务器。若已设置 `DSH_INSTALL_DIR`，可用能加载该安装包的 Node 运行时执行 `test/exec-host.integration.mjs`，在本机验证 DSH 的执行主机协议。
+在源码目录使用 Node 24 运行 `npm install --ignore-scripts` 和 `npm test`。测试使用隔离项目、内存文件服务和界面事件夹具，不访问 SSH 服务器。若已设置 `DSH_INSTALL_DIR`，可用能加载该安装包的 Node 运行时分别执行：
+
+- `test/connection.integration.mjs`：通过 DSH 的客户端和宿主连接组件读写临时文件，核对内存会话的事件完全不变。
+- `test/exec-host.integration.mjs`：在本机验证 DSH 的执行主机协议。

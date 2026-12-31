@@ -2,40 +2,30 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { apply, inject } from '../index.js';
-import { panel, project } from './fixture.js';
+import { inject } from '../index.js';
+import { mountHost, panel, project } from './fixture.js';
 
 function host(t, root) {
   const session = { root, mode: 'workspace-write' };
-  const agent = { session }, hooks = {}, registrations = [];
-  let command;
-  apply({
+  return mountHost(t, session, {
     get: key => key === 'toolExecHosts' ? { selectionOf: s => s.toolHost } : undefined,
-    commands: { register(def) { command = def; } },
-    tools: { register(def) { registrations.push(def.name); } },
-    systemPrompt: { context(def) { registrations.push(def.name); } },
     workingDirectory: { get: s => s.root, host: s => s.remote },
     sandboxPolicy: { resolve: ({ session: s }) => ({ mode: s.mode, workspaceRoot: s.root }) },
-    on(name, fn) { hooks[name] = fn; },
   });
-  t.after(hooks.dispose);
-  const execute = (rawInput, signal = new AbortController().signal) => command.handler({ agent, rawInput, signal });
-  const call = async data => JSON.parse((await execute(JSON.stringify(data))).text);
-  return { session, hooks, command, execute, call, registrations };
 }
 
 const list = { action: 'list' };
 const read = path => ({ action: 'read', path });
 const save = (doc, text) => ({ ...doc, action: 'save', text });
 
-test('the editor works without any agent hooks, model tools or prompt provider', async t => {
+test('the editor registers a private RPC channel, not a chat command, model tool or prompt provider', async t => {
   const root = await project(t);
-  const { registrations, hooks, command, call } = host(t, root);
+  const { registrations, hooks, channel, call } = host(t, root);
   assert.deepEqual(registrations, []);
   assert.deepEqual(Object.keys(hooks), ['dispose']);
-  assert.ok(!inject.includes('tools') && !inject.includes('systemPrompt'));
-  assert.equal(command.recordInput, false);
-  assert.equal(command.name, 'ai-rules');
+  assert.ok(!inject.includes('commands') && !inject.includes('tools') && !inject.includes('systemPrompt'));
+  assert.ok(inject.includes('connection') && inject.includes('sessionController'));
+  assert.ok(channel && channel !== '/api');
   const state = await call(list);
   assert.deepEqual(state, { workspace: state.workspace, files: [], readonly: false, warnings: [] });
   assert.deepEqual(await readdir(root), []);
@@ -43,33 +33,76 @@ test('the editor works without any agent hooks, model tools or prompt provider',
   assert.deepEqual(await call(list), { error: 'cancelled' });
 });
 
-test('only list, read and guarded save are available to the panel command', async t => {
+test('only list, read and guarded save are available on the file endpoint', async t => {
   const root = await project(t);
-  const { execute, call } = host(t, root);
-  const result = await execute('');
-  assert.equal(result.kind, 'success');
-  assert.deepEqual(JSON.parse(result.text).files, []);
-  for (const raw of ['not JSON', 'null', '[]', '{"action":"delete"}', '{"action":"apply"}']) {
-    const reply = await execute(raw);
-    assert.equal(reply.kind, 'error');
-    assert.deepEqual(JSON.parse(reply.text), { error: 'invalid' });
+  const { call, lookups } = host(t, root);
+  for (const request of ['not JSON', null, [], { action: 'delete' }, { action: 'apply' }]) {
+    assert.deepEqual(await call(request), { error: 'invalid' });
   }
+  assert.deepEqual(await call(list, { endpoint: 'other' }), { error: 'invalid' });
+  assert.deepEqual(lookups, []);
   const path = 'AGENTS.md';
   assert.equal((await call({ ...read(path), action: 'save', text: 'x', version: null })).error, 'workspace');
   assert.equal((await call(read('../AGENTS.md'))).error, 'path');
   assert.deepEqual(await readdir(root), []);
 });
 
+test('only an authenticated live owner can resolve a session, including on read', async t => {
+  const root = await project(t);
+  const { call, account, lookups } = host(t, root);
+  const marker = 'body must stay private';
+  await writeFile(join(root, 'AGENTS.md'), marker);
+  for (const peer of [null, {}, { principal: { kind: 'guest' }, signal: new AbortController().signal }]) {
+    for (const request of [list, read('AGENTS.md'), { action: 'save', path: 'AGENTS.md', text: marker }]) {
+      assert.deepEqual(await call(request, { peer }), { error: 'forbidden' });
+    }
+  }
+  account.abort();
+  assert.deepEqual(await call(list), { error: 'cancelled' });
+  assert.deepEqual(lookups, []);
+  assert.equal(await readFile(join(root, 'AGENTS.md'), 'utf8'), marker);
+});
+
+test('bad identities, missing sessions and session substitutions cannot select another workspace', async t => {
+  const root = await project(t);
+  const { invoke, ctx, lookups, call, session } = host(t, root);
+  for (const id of ['', null, 42, '  ', '../other', 'x\0y']) {
+    const reply = await invoke({ sessionId: id, request: list });
+    assert.equal(reply.error.code, 'rules/invalid');
+  }
+  assert.deepEqual(lookups, []);
+  const unknown = await invoke({ sessionId: 'absent', request: list });
+  assert.equal(unknown.error.code, 'rules/session');
+  ctx.sessionController.resolveAgent = async () => ({ agent: { id: 'different', session } });
+  assert.deepEqual(await call(list), { error: 'session' });
+});
+
+test('closing the connection during session lookup prevents publication and private error details', async t => {
+  const root = await project(t);
+  const { call, ctx, account, session, invoke } = host(t, root);
+  const doc = await call(read('CLAUDE.md'));
+  const resolve = ctx.sessionController.resolveAgent;
+  const ready = Promise.withResolvers(), pending = Promise.withResolvers();
+  ctx.sessionController.resolveAgent = async id => { ready.resolve(); await pending.promise; return resolve(id); };
+  const task = invoke({ sessionId: session.id, request: save(doc, 'private draft') });
+  await ready.promise;
+  account.abort(); pending.resolve();
+  const reply = await task;
+  assert.equal(reply.error.code, 'rules/cancelled');
+  assert.doesNotMatch(JSON.stringify(reply), /private draft|CLAUDE/);
+  assert.deepEqual(await readdir(root), []);
+});
+
 test('workspace switch, read-only mode and aborted operations do not publish', async t => {
   const root = await project(t);
-  const { session, call, execute } = host(t, root);
+  const { session, call } = host(t, root);
   const doc = await call(read('AGENTS.md'));
   session.mode = 'read-only';
   assert.equal((await call(list)).readonly, true);
   assert.equal((await call(save(doc, 'blocked'))).error, 'readonly');
   session.mode = 'workspace-write';
-  const aborted = await execute(JSON.stringify(save(doc, 'blocked')), AbortSignal.abort());
-  assert.equal(JSON.parse(aborted.text).error, 'cancelled');
+  const aborted = await call(save(doc, 'blocked'), { signal: AbortSignal.abort() });
+  assert.equal(aborted.error, 'cancelled');
   session.root = await project(t);
   assert.equal((await call(save(doc, 'wrong project'))).error, 'workspace');
   assert.deepEqual(await readdir(root), []);
@@ -103,17 +136,11 @@ test('an unserved SSH workspace cannot be opened as a local directory', async t 
 async function editor(t, root, onReply) {
   const api = host(t, root);
   const calls = [];
-  const ui = await panel(t, async (sessionId, line, attachments, signal) => {
-    const prefix = '/' + api.command.name + ' ';
-    assert.equal(sessionId, 'panel-session');
-    assert.equal(attachments.length, 0);
-    assert.ok(line.startsWith(prefix));
-    const rawInput = line.slice(prefix.length);
-    const request = JSON.parse(rawInput);
-    calls.push(request.action);
-    const result = await api.execute(rawInput, signal);
-    onReply?.(request.action, result, api.session);
-    return { ok: true, value: { commandId: 'test', result } };
+  const ui = await panel(t, async (channel, endpoint, payload, signal) => {
+    calls.push(payload.request.action);
+    const result = await api.rpc(channel, endpoint, payload, signal);
+    onReply?.(payload.request.action, result, api.session);
+    return result;
   });
   assert.deepEqual(calls, [], 'mount does no file I/O');
   await ui.click('规则');
@@ -201,7 +228,7 @@ test('save and reload use disk versions; a conflict or cancelled discard keeps t
 test('a mismatched save receipt neither replaces the draft nor reports success', async t => {
   const root = await project(t);
   const { ui, calls } = await editor(t, root, (action, reply) => {
-    if (action === 'save') reply.text = JSON.stringify({ ...JSON.parse(reply.text), text: '过期正文' });
+    if (action === 'save') reply.value.text = '过期正文';
   });
   await ui.click('.cursorrules');
   ui.edit('本次草稿');
@@ -254,7 +281,7 @@ test('malformed refresh after a confirmed save keeps the new version usable', as
   const root = await project(t);
   let corrupt = false;
   const { ui } = await editor(t, root, (action, reply) => {
-    if (action === 'list' && corrupt) reply.text = JSON.stringify({ ...JSON.parse(reply.text), files: [null] });
+    if (action === 'list' && corrupt) reply.value.files = [null];
   });
   await ui.click('.cursorrules');
   corrupt = true;

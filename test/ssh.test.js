@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply } from '../index.js';
+import { mountHost } from './fixture.js';
 
 const root = 'ssh://demo/project';
 const mdc = '.cursor/rules/sample.mdc';
@@ -53,15 +53,11 @@ function mount(t) {
       return { operation: existing ? 'update' : 'create', version: rows.get(path).version };
     },
   };
-  let command;
-  apply({
-    commands: { register(def) { command = def; } },
+  const { call } = mountHost(t, session, {
     get: name => name === 'fs' ? files : undefined,
     workingDirectory: { host: () => undefined, get: () => session.root },
     sandboxPolicy: { resolve: () => ({ workspaceRoot: session.policyRoot ?? session.root, mode: session.mode, sessionId: 'example-session' }) },
-    on(name, fn) { if (name === 'dispose') t.after(fn); },
   });
-  const call = async data => JSON.parse((await command.handler({ agent: { session }, rawInput: JSON.stringify(data), signal: new AbortController().signal })).text);
   return { session, reads, writes, files, rows, call, put };
 }
 

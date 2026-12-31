@@ -22,8 +22,9 @@ window.__ModuleLoader__.load({
       encoding: '请使用不含空字符的 UTF-8 文本', large: '文件超过 64 KiB，请先精简',
       invalid: '请求格式不正确，请重新打开规则', limit: '文件较多，列表只显示前 64 个 MDC 文件，最多检查 1024 个目录项',
       io: '无法完成文件操作，请检查权限和文件状态', cancelled: '操作已取消，请检查文件',
-      unavailable: '规则命令不可用。请确认插件已启用，再刷新页面',
-      transport: '未收到回复。请检查会话连接和权限，再刷新列表',
+      forbidden: '仅 DSH 所有者可打开规则文件，请使用所有者账号',
+      session: '当前会话不可用，请重新打开会话后再试',
+      transport: '未收到回复。请检查连接，确认插件已加载后再刷新列表',
       response: '无法读取规则列表或文件，请刷新页面后重试',
       uncertain: '无法确认是否已保存。请先复制草稿，再重新读取文件核对', skipped: '已跳过',
     };
@@ -44,8 +45,9 @@ window.__ModuleLoader__.load({
       encoding: 'Use UTF-8 text without null characters.', large: 'Reduce the file to 64 KiB or less.',
       invalid: 'Invalid request. Reopen Rules.', limit: 'Listing is limited to 64 MDC files and 1,024 directory entries.',
       io: 'File operation failed. Check permissions and file contents.', cancelled: 'Cancelled. Check the file.',
-      unavailable: 'The rules command is unavailable. Check that the plugin is enabled and reload the page.',
-      transport: 'No reply. Check the session connection and permissions, then refresh the list.',
+      forbidden: 'Only the DSH owner can open rule files. Use the owner account.',
+      session: 'This session is unavailable. Reopen it and try again.',
+      transport: 'No reply. Check the connection and plugin, then refresh the list.',
       response: 'Could not read the list or file. Reload the page and try again.',
       uncertain: 'Could not confirm the save. Copy your draft, then reload the file to check.', skipped: 'Skipped',
     };
@@ -89,14 +91,15 @@ window.__ModuleLoader__.load({
 
     function decode(reply, data) {
       const invalid = data.action === 'save' ? 'uncertain' : 'response';
-      if (reply?.ok !== true) throw failure(data.action === 'save' ? 'uncertain' : 'transport');
-      if (reply.value === undefined) throw failure('unavailable');
-      const result = reply.value?.result;
-      if (typeof result?.text !== 'string') throw failure(invalid);
-      let value;
-      try { value = JSON.parse(result.text); } catch { throw failure(invalid); }
-      if (result.kind === 'error' && typeof value?.error === 'string' && Object.hasOwn(en, value.error)) throw failure(value.error);
-      if (result.kind !== 'success' || !nonempty(value?.workspace) || value.error) throw failure(invalid);
+      if (reply?.ok !== true) {
+        const code = reply?.error?.code;
+        if (reply?.ok === false && typeof code === 'string' && code.startsWith('rules/') && Object.hasOwn(en, code.slice(6))) {
+          throw failure(code.slice(6));
+        }
+        throw failure(data.action === 'save' ? 'uncertain' : 'transport');
+      }
+      const value = reply.value;
+      if (!nonempty(value?.workspace) || value.error) throw failure(invalid);
       if (data.action === 'list') {
         if (!validList(value)) throw failure(invalid);
       } else if (value.workspace !== data.workspace || value.path !== data.path || typeof value.text !== 'string' ||
@@ -109,7 +112,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots','locale','remote','remote.commands'],
+      inject: ['slots','locale','connection'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(ns, 'en', en));
         ctx.effect(() => ctx.locale.register(ns, 'zh', zh));
@@ -117,9 +120,9 @@ window.__ModuleLoader__.load({
         function inject(sessionId) {
           return {
             async request(data, signal) {
-              const line = '/ai-rules ' + JSON.stringify(data);
+              signal.throwIfAborted();
               let reply;
-              try { reply = await ctx.remote.commands.execute(sessionId, line, [], signal); }
+              try { reply = await ctx.connection.rpc.call('/' + ns, 'files', { sessionId, request: data }, signal); }
               catch { throw failure(data.action === 'save' ? 'uncertain' : 'transport'); }
               signal.throwIfAborted();
               return decode(reply, data);

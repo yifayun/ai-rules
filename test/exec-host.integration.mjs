@@ -5,8 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { apply } from '../index.js';
-import { project } from './fixture.js';
+import { mountHost, project } from './fixture.js';
 
 const requireDSH = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const load = specifier => import(pathToFileURL(requireDSH.resolve(specifier)));
@@ -41,21 +40,15 @@ try {
   const caps = await hosts.capabilities(handle, { signal });
   assert.equal(caps.cwd, root);
   console.log('DSH daemon handshake:', caps.platform, process.versions.node);
-  const session = {}, agent = { session }, hooks = {};
-  let command;
   // Only the outer session and UI are fixtures; all I/O uses DSH's shipped registry and daemon.
-  apply({
+  const api = mountHost({ after: fn => cleanup.push(fn) }, {}, {
     get: key => key === 'execHosts' ? hosts : undefined,
-    commands: { register(def) { command = def; } },
     workingDirectory: { host: () => ({ id: handle, cwd: root }) },
     sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: root }) },
-    on(name, fn) { hooks[name] = fn; },
   });
-  cleanup.push(hooks.dispose);
   const call = async data => {
-    const reply = await command.handler({ agent, signal, rawInput: JSON.stringify(data) });
-    const result = JSON.parse(reply.text);
-    assert.equal(reply.kind, 'success', `${data.action}: ${result.error}`);
+    const result = await api.call(data, { signal });
+    assert.equal(result.error, undefined, `${data.action}: ${result.error}`);
     return result;
   };
   const path = 'AGENTS.md', file = join(root, path);

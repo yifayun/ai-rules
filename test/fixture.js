@@ -2,6 +2,46 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import assert from 'node:assert/strict';
+import { apply } from '../index.js';
+
+export function mountHost(t, session, services = {}) {
+  const hooks = {}, registrations = [], lookups = [];
+  const account = new AbortController(), lifetime = new AbortController();
+  const owner = { principal: { kind: 'owner' }, signal: account.signal };
+  session.id ??= 'panel-session';
+  const agent = { id: session.id, session, lifetimeSignal: lifetime.signal };
+  let channel, handle;
+  const ctx = {
+    connection: { rpc: { handle(route, handler) { channel = route; handle = handler; } } },
+    sessionController: { async resolveAgent(id) {
+      lookups.push(id);
+      return id === session.id ? { agent } : { error: { code: 'session/not-found' } };
+    } },
+    sessions: { get: id => id === session.id ? session : undefined },
+    commands: { register(def) { registrations.push(def.name); } },
+    tools: { register(def) { registrations.push(def.name); } },
+    systemPrompt: { context(def) { registrations.push(def.name); } },
+    on(name, fn) { hooks[name] = fn; },
+    ...services,
+  };
+  apply(ctx);
+  t.after(hooks.dispose);
+  const invoke = (payload, { endpoint = 'files', signal = new AbortController().signal, peer = owner } = {}) =>
+    handle(endpoint, structuredClone(payload), signal, peer);
+  const rpc = async (route, endpoint, payload, signal) => {
+    assert.equal(route, channel);
+    assert.equal(endpoint, 'files');
+    assert.equal(payload.sessionId, session.id);
+    return invoke(payload, { endpoint, signal });
+  };
+  const call = async (request, opts) => {
+    const reply = await invoke({ sessionId: session.id, request }, opts);
+    if (reply.ok) return reply.value;
+    assert.match(reply.error.code, /^rules\//);
+    return { error: reply.error.code.slice(6) };
+  };
+  return { ctx, session, hooks, registrations, lookups, owner, account, lifetime, channel, invoke, call, rpc, dispose: hooks.dispose };
+}
 
 export async function client(react = {}) {
   let bundle;
@@ -10,14 +50,14 @@ export async function client(react = {}) {
   return bundle.factory(name => { assert.equal(name, 'react'); return react; });
 }
 
-export async function mountClient(t, execute, messages = {}, react) {
+export async function mountClient(t, call, messages = {}, react) {
   const plugin = await client(react);
   const entries = [];
   const cleanup = [];
   const dispose = () => { while (cleanup.length) cleanup.pop()(); };
   t.after(dispose);
   plugin.apply({
-    remote: { commands: { execute } },
+    connection: { rpc: { call } },
     effect(setup) { cleanup.push(setup()); },
     slots: {
       inject(slot, mount) { if (slot === 'conversation.input.right') mount(); },
@@ -39,7 +79,7 @@ export async function mountClient(t, execute, messages = {}, react) {
 }
 
 // Exercise the component's handlers in Node. No browser layout or React scheduling is simulated.
-export async function panel(t, execute) {
+export async function panel(t, call) {
   const hooks = [], nodes = [];
   let cursor, notify, opened = false;
   const dialog = {
@@ -63,7 +103,7 @@ export async function panel(t, execute) {
     useEffect(setup) { if (!(cursor++ in hooks)) { hooks[cursor - 1] = true; t.after(setup()); } },
     useSyncExternalStore: (_, snapshot) => snapshot(),
   };
-  const { entry, render } = await mountClient(t, execute, {}, react);
+  const { entry, render } = await mountClient(t, call, {}, react);
   const sessionId = 'panel-session';
   const component = render({ sessionId, ...entry.inject(sessionId), useDocumentPortal: () => 'portal' });
   function draw() {

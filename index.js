@@ -1,19 +1,28 @@
-import { errorCode, fail, operate } from './store.js';
+import { allowed, errorCode, fail, limit, operate } from './store.js';
 import { remoteOperate } from './remote.js';
 
-export const inject = ['commands', 'workingDirectory', 'sandboxPolicy'];
+export const inject = ['connection', 'webServer', 'sessionController', 'sessions', 'workingDirectory', 'sandboxPolicy'];
 
 // Normalize only trailing separators below the SSH root. Host aliases and filenames are case sensitive.
 function directoryPath(value) {
   return typeof value === 'string' && /^ssh:\/\/[^/]+\/[^/]/.test(value) ? value.replace(/\/+$/, '') : value;
 }
 
-function argument(rawInput = '') {
-  if (!rawInput.trim()) return { action: 'list' };
-  let request;
-  try { request = JSON.parse(rawInput); } catch { fail('invalid'); }
-  if (!['list', 'read', 'save'].includes(request?.action)) fail('invalid');
-  return request;
+function failure(code) {
+  return { ok: false, error: { code: `rules/${code}`, message: 'Rule file request failed.', details: {} } };
+}
+
+function parseRequest(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) fail('invalid');
+  const { action, path, workspace, version, text } = data;
+  if (action === 'list') return { action };
+  if (action !== 'read' && action !== 'save') fail('invalid');
+  if (!allowed(path)) fail('path');
+  if ((action === 'save' || workspace !== undefined) && (typeof workspace !== 'string' || !workspace)) fail('workspace');
+  if (action === 'read') return { action, path, workspace };
+  if (typeof text !== 'string' || !(version === null || (typeof version === 'string' && version))) fail('invalid');
+  if (text.length > limit * 2) fail('large');
+  return { action, path, workspace, version, text };
 }
 
 export function apply(ctx) {
@@ -51,11 +60,13 @@ export function apply(ctx) {
 
   async function perform(session, request, signal) {
     if (signal.aborted) fail('cancelled');
+    if (ctx.sessions.get(session.id) !== session) fail('workspace');
     const target = project(session);
     const { mode, sessionId } = ctx.sandboxPolicy.resolve({ session });
     const current = () => {
       if (signal.aborted) return false;
       try {
+        if (ctx.sessions.get(session.id) !== session) return false;
         const next = project(session);
         return target.host === next.host && target.cwd === next.cwd;
       } catch { return false; }
@@ -78,20 +89,36 @@ export function apply(ctx) {
     return result;
   }
 
-  ctx.commands.register({
-    name: 'ai-rules', description: 'List rule files in this workspace. Open Rules to edit a file.',
-    recordInput: false,
-    async handler({ agent, rawInput, signal }) {
-      const active = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
-      const task = Promise.resolve().then(() => perform(agent?.session, argument(rawInput), active));
-      pending.add(task);
-      try {
-        return { kind: 'success', text: JSON.stringify(await task) };
-      } catch (error) {
-        return { kind: 'error', text: JSON.stringify({ error: errorCode(error) }) };
-      } finally {
-        pending.delete(task);
-      }
-    },
+  async function dispatch(payload, signal) {
+    if (signal.aborted) return failure('cancelled');
+    const { sessionId, request } = payload ?? {};
+    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 512 ||
+        /[\x00-\x1f/\\]/.test(sessionId) || sessionId === '.' || sessionId === '..') return failure('invalid');
+    const data = parseRequest(request);
+    // Use DSH's ordinary-session resolver, including its cold-resume and subagent ownership checks.
+    const resolved = await ctx.sessionController.resolveAgent(sessionId);
+    if (signal.aborted) return failure('cancelled');
+    const agent = resolved?.agent;
+    if (resolved?.error || agent?.id !== sessionId || agent.session?.id !== sessionId) return failure('session');
+    const active = agent.lifetimeSignal ? AbortSignal.any([signal, agent.lifetimeSignal]) : signal;
+    return { ok: true, value: await perform(agent.session, data, active) };
+  }
+
+  // Connection owns authentication and route teardown. Private channels must check
+  // the caller before looking up a session: they do not pass through the Remote gateway.
+  ctx.connection.rpc.handle('/ai-rules', async (endpoint, payload, signal, peer) => {
+    if (peer?.principal?.kind !== 'owner' || !peer.signal) return failure('forbidden');
+    if (endpoint !== 'files') return failure('invalid');
+    if (lifetime.signal.aborted) return failure('cancelled');
+    const active = AbortSignal.any([signal, peer.signal, lifetime.signal]);
+    const task = Promise.resolve().then(() => dispatch(payload, active));
+    pending.add(task);
+    try {
+      return await task;
+    } catch (error) {
+      return failure(errorCode(error));
+    } finally {
+      pending.delete(task);
+    }
   });
 }

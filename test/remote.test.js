@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { posix } from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { apply } from '../index.js';
-import { panel } from './fixture.js';
+import { mountHost, panel } from './fixture.js';
 
 const cwd = '/project';
 const rule = '.cursor/rules/ui.mdc';
@@ -76,8 +75,7 @@ function setup(t) {
   const a = machine(), b = machine();
   const machines = new Map([['a', a], ['b', b]]);
   const session = { target: { host: 'a', cwd }, mode: 'workspace-write' };
-  const agent = { session }, hooks = {}, calls = [];
-  let command;
+  const calls = [];
   const execHosts = {
     handle: id => id,
     get(id) {
@@ -109,23 +107,12 @@ function setup(t) {
       };
     },
   };
-  const ctx = {
+  const api = mountHost(t, session, {
     get: key => ({ execHosts, toolExecHosts: { selectionOf: s => s.target } })[key],
-    commands: { register(def) { command = def; } },
     workingDirectory: { host: s => s.directory, get: () => 'C:\\local' },
     sandboxPolicy: { resolve: ({ session: s }) => ({ mode: s.mode, workspaceRoot: 'C:\\local', additionalWritableRoots: ['C:\\extra'] }) },
-    on(name, fn) { hooks[name] = fn; },
-  };
-  apply(ctx);
-  t.after(hooks.dispose);
-  const signal = new AbortController().signal;
-  return {
-    session, a, b, calls, machines, agent, command, dispose: hooks.dispose,
-    async call(request) {
-      const reply = await command.handler({ rawInput: JSON.stringify(request), agent, signal });
-      return JSON.parse(reply.text);
-    },
-  };
+  });
+  return { ...api, a, b, calls, machines };
 }
 
 test('remote list never transfers bodies; only opening one file checks its encoding', async t => {
@@ -198,11 +185,7 @@ test('linked parents, late replies, missing registrations and malformed results 
 
 const save = (doc, text) => ({ ...doc, action: 'save', text });
 async function editor(t, api) {
-  const ui = await panel(t, async (_, line, attachments, signal) => {
-    const rawInput = line.slice(api.command.name.length + 2);
-    const result = await api.command.handler({ agent: api.agent, rawInput, signal, attachments });
-    return { ok: true, value: { result } };
-  });
+  const ui = await panel(t, api.rpc);
   await ui.click('规则');
   assert.equal(ui.error, '');
   await ui.click('AGENTS.md');

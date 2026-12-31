@@ -34,11 +34,9 @@ test('ai-rules ships a consistent manifest, loader, patch, translations and depe
   assert.doesNotMatch(client, /require\(['"]@deepseek|innerHTML|dangerouslySetInnerHTML/);
 });
 
-test('the panel waits for the command namespace, not just the remote gateway', async () => {
+test('the panel only requires the Connection service, never the chat command namespace', async () => {
   const plugin = await client();
-  const ready = new Set(['slots', 'locale', 'remote']);
-  assert.deepEqual(Array.from(plugin.inject).filter(name => !ready.has(name)), ['remote.commands']);
-  assert.ok(plugin.inject.includes('remote'));
+  assert.deepEqual(Array.from(plugin.inject).sort(), ['connection', 'locale', 'slots']);
 });
 
 test('one named Rules entry mounts beside submit even without a footer dock', async t => {
@@ -58,20 +56,20 @@ test('hot replacement can register the Rules button again in the same locale ser
   assert.deepEqual(messages, {});
 });
 
-test('panel distinguishes missing commands, rejected calls, invalid replies and uncertain saves', async t => {
+test('panel distinguishes failed RPC, invalid replies and uncertain saves without a command fallback', async t => {
   let reply;
   let calls = 0;
   const { entry } = await mountClient(t, async () => { calls++; return reply; });
   assert.equal(typeof entry.inject, 'function', 'panel needs a session-bound request action');
   const { request } = entry.inject('session-a');
   const list = () => request({ action: 'list' }, new AbortController().signal);
-  reply = { ok: true, value: undefined };
-  await assert.rejects(list, { code: 'unavailable' });
+  reply = { ok: false, error: { code: 'rules/forbidden', message: 'denied', details: {} } };
+  await assert.rejects(list, { code: 'forbidden' });
   reply = { ok: false, error: { code: 'connection/closed' } };
   await assert.rejects(list, { code: 'transport' });
-  reply = { ok: true, value: { result: { kind: 'success', text: 'not JSON' } } };
+  reply = { ok: true, value: undefined };
   await assert.rejects(list, { code: 'response' });
-  reply = { ok: true, value: { result: { kind: 'error', text: '{"workspace":"x","files":[]}' } } };
+  reply = { ok: true, value: { result: { kind: 'success', text: '{"workspace":"x","files":[],"readonly":false}' } } };
   await assert.rejects(list, { code: 'response' });
   reply = { ok: false, error: { code: 'connection/closed' } };
   await assert.rejects(request({ action: 'save', path: 'AGENTS.md', text: 'draft' }, new AbortController().signal), { code: 'uncertain' });
@@ -80,10 +78,10 @@ test('panel distinguishes missing commands, rejected calls, invalid replies and 
 
 test('panel rejects incomplete list details before rendering and invalid save confirmations', async t => {
   let result;
-  const { entry } = await mountClient(t, async () => ({ ok: true, value: { result } }));
+  const { entry } = await mountClient(t, async () => ({ ok: true, value: result }));
   const { request } = entry.inject('session-c');
   const call = (data, value) => {
-    result = { kind: 'success', text: JSON.stringify(value) };
+    result = value;
     return request(data, new AbortController().signal);
   };
   const list = { workspace: 'a', readonly: false, files: [] };
